@@ -189,14 +189,12 @@ fucli -u "$RPC_URL" push action flon setbpstake \
   '[true,"500000.00000000 FLON",1814400]' -p flon@dao
 
 # 第三个参数仅为旧 ABI 兼容，必须为 0 FLON，不参与奖励计算。
+# 第一阶段只启动 BP 排班；零 reward_epoch_start 表示基础奖励保持关闭。
 fucli -u "$RPC_URL" push action flon setprodcfg \
-  '["<SCHEDULE_START_UTC>","<REWARD_EPOCH_START_UTC>","0.00000000 FLON"]' \
+  '["<SCHEDULE_START_UTC>","1970-01-01T00:00:00.000","0.00000000 FLON"]' \
   -p flon@active
 
-# 6 小时 GAS epoch；95% 用于 Active 健康统计/全网事故判定；
-# GAS 的 10% 进入节点池，其中 Active 80%、Standby 最多 20%。
-fucli -u "$RPC_URL" push action flon setgasrwcfg \
-  '[true,43200,9500,1000,8000]' -p flon@dao
+# GAS 奖励在第一阶段保持未配置或 disabled，不提交启用动作。
 
 fucli -u "$RPC_URL" push action flon setibintervl '[12000]' -p flon@active
 ```
@@ -205,7 +203,7 @@ fucli -u "$RPC_URL" push action flon setibintervl '[12000]' -p flon@active
 
 - `setbpquorum` 只能设置 3–21，但本次主网冻结值为 21；
 - `setbpstake` 的等待期必须为 1–365 天；
-- `schedule_start` 必须在未来；`reward_epoch_start >= schedule_start`；
+- `schedule_start` 必须在未来；零 `reward_epoch_start` 表示基础奖励关闭。以后单独启用时，`reward_epoch_start` 必须是未来时间且不早于原 `schedule_start`；
 - 基础挖矿预算固定为 500,000,000 FLON，每 315,360,000 个奖励资格区块减半；
 - GAS 参数启用后必须先用原参数关闭，才能更改配置，再重新启用；
 - 主网建议至少预留 24–72 小时 Candidate 注册和 Voter 投票窗口。
@@ -276,12 +274,11 @@ dao.gov::init(["flon","flon","8,POWER"])
 
 flon::setbpquorum([21])
 flon::setbpstake([true,"500000.00000000 FLON",1814400])
-flon::setprodcfg([SCHEDULE_START_UTC,REWARD_EPOCH_START_UTC,"0.00000000 FLON"])
-flon::setgasrwcfg([true,43200,9500,1000,8000])
+flon::setprodcfg([SCHEDULE_START_UTC,"1970-01-01T00:00:00.000","0.00000000 FLON"])
 flon::setibintervl([12000])
 ```
 
-`SCHEDULE_START_UTC` 和 `REWARD_EPOCH_START_UTC` 必须在发布会上最终冻结，且为未来时间。`setprodcfg` 的第三个兼容参数必须精确为 `0.00000000 FLON`。`setrwdcfg` 只用于需要保留历史计划的已有链迁移，新主网不执行。任何环境都不得调用 `closeepoch`。
+上述配置只启动 21 BP 排班，不启动基础奖励；`gasrewcfg` 保持未配置或 disabled。`SCHEDULE_START_UTC` 必须在发布会上最终冻结为未来时间。待决定开启奖励时，再以同一个 `SCHEDULE_START_UTC` 和新的未来 `REWARD_EPOCH_START_UTC` 调用 `setprodcfg`，随后按治理决议单独启用 `setgasrwcfg([true,43200,9500,1000,8000])`。`setprodcfg` 的第三个兼容参数必须精确为 `0.00000000 FLON`。`setrwdcfg` 只用于需要保留历史计划的已有链迁移，新主网不执行。任何环境都不得调用 `closeepoch`。
 
 #### 5.1.4 Treasury 和 DAO 治理
 

@@ -232,6 +232,41 @@ BOOST_FIXTURE_TEST_CASE( producer_configuration_uses_fixed_reward_schedule, eosi
    BOOST_REQUIRE_EQUAL(7200u, plan["epoch_slots"].as_uint64());
 } FC_LOG_AND_RETHROW()
 
+BOOST_FIXTURE_TEST_CASE( producer_schedule_can_start_without_rewards_and_move_reward_start,
+                         eosio_system_tester ) try {
+   const auto schedule_start = control->pending_block_time() + fc::seconds(1);
+   const auto initial_reward_start = schedule_start + fc::seconds(2 * 86400);
+   const auto earlier_reward_start = schedule_start + fc::seconds(86400);
+   const auto configure = [&](const auto& reward_start) {
+      return push_action(config::system_account_name, "setprodcfg"_n, mvo()
+         ("schedule_start", schedule_start)
+         ("reward_epoch_start", reward_start)
+         ("initial_block_reward", core_sym::from_string("0.0000")));
+   };
+
+   BOOST_REQUIRE_EQUAL(success(), configure(fc::time_point{}));
+   BOOST_REQUIRE(get_row_by_account(config::system_account_name,
+                                    config::system_account_name,
+                                    "rewardplans"_n, name{}).empty());
+   produce_block(fc::seconds(12));
+   BOOST_REQUIRE_EQUAL(core_sym::from_string("0.0000"),
+                       get_global_state()["total_produced_rewards"].as<asset>());
+
+   BOOST_REQUIRE_EQUAL(success(), configure(initial_reward_start));
+   const auto read_start_slot = [&]() {
+      const auto data = get_row_by_account(config::system_account_name,
+                                           config::system_account_name,
+                                           "rewardplans"_n, name{});
+      BOOST_REQUIRE(!data.empty());
+      const auto plan = abi_ser.binary_to_variant(
+         "reward_epoch_plan", data, abi_serializer::create_yield_function(abi_serializer_max_time));
+      return plan["start_slot"].as_uint64();
+   };
+   const auto original_slot = read_start_slot();
+   BOOST_REQUIRE_EQUAL(success(), configure(earlier_reward_start));
+   BOOST_REQUIRE_EQUAL(original_slot - uint64_t{86400 * 2}, read_start_slot());
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( producer_configuration_rejects_legacy_reward_override, eosio_system_tester ) try {
    const auto start_time = control->pending_block_time();
    BOOST_REQUIRE_EQUAL(

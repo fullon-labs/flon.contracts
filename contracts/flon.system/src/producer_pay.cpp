@@ -821,10 +821,20 @@ namespace eosiosystem {
             "producer schedule start cannot change after activation");
       }
 
+      // A zero reward start allows elected BPs to produce blocks without
+      // starting base reward accounting. Rewards require a later, explicit
+      // setprodcfg call with a future epoch start.
+      if (reward_epoch_start == time_point()) {
+         check(_gstate.reward_started_time == time_point(),
+               "producer rewards have already been configured");
+         return;
+      }
+
       check(reward_epoch_start >= _gstate.election_activated_time,
             "reward epoch start cannot precede producer schedule start");
       if (_gstate.reward_started_time == time_point() || _gstate.reward_started_time > now ) {
          check(reward_epoch_start > now, "reward epoch start must be in the future");
+         const bool reward_start_changed = _gstate.reward_started_time != reward_epoch_start;
          _gstate.reward_started_time = reward_epoch_start;
          reward_epoch_plans_table reward_plans(get_self(), get_self().value);
          legacy_reward_epoch_config_v2_singleton legacy_config(get_self(), get_self().value);
@@ -834,6 +844,18 @@ namespace eosiosystem {
                row.first_epoch_id = 0;
                row.start_slot = start_slot.slot;
                row.epoch_slots = reward_epoch_slots;
+            });
+         } else if (reward_start_changed) {
+            check(!legacy_config.exists(), "cannot reschedule a legacy reward epoch plan");
+            auto first = reward_plans.begin();
+            check(first != reward_plans.end() && first->first_epoch_id == 0,
+                  "cannot reschedule an existing reward epoch plan");
+            auto second = first;
+            check(++second == reward_plans.end(),
+                  "cannot reschedule an existing reward epoch plan");
+            const block_timestamp start_slot(reward_epoch_start);
+            reward_plans.modify(first, same_payer, [&](auto& row) {
+               row.start_slot = start_slot.slot;
             });
          }
          // This legacy field remains serialized for live-chain compatibility;

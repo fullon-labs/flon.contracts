@@ -807,8 +807,8 @@ namespace eosiosystem {
           * Gas-funded FLON rewards are configured separately by setgasrwcfg.
           *
           * @param schedule_start - time at which vote-ranked producer schedules become active
-          * @param reward_epoch_start - epoch-zero and base reward start; must not precede schedule_start
-          * @param initial_block_reward - initial FLON reward generated per produced block
+          * @param reward_epoch_start - zero keeps base rewards disabled; otherwise a future epoch-zero start not before schedule_start
+          * @param initial_block_reward - deprecated compatibility field; must be zero FLON
           */
          [[eosio::action]]
          void setprodcfg( const time_point& schedule_start, const time_point& reward_epoch_start,
