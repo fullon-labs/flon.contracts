@@ -86,6 +86,10 @@ public:
 
    }
 
+   action_result destroyglon( account_name issuer ) {
+      return push_action( issuer, "destroyglon"_n, mvo() );
+   }
+
    action_result transfer( account_name from,
                   account_name to,
                   asset        quantity,
@@ -120,6 +124,29 @@ public:
 };
 
 BOOST_AUTO_TEST_SUITE(eosio_token_tests)
+
+BOOST_FIXTURE_TEST_CASE( destroy_retired_glon_only, eosio_token_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), create("alice"_n, asset::from_string("100.00000000 GLON")));
+   BOOST_REQUIRE_EQUAL(success(), issue("alice"_n, asset::from_string("10.00000000 GLON"), "test"));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("GLON supply must be zero"), destroyglon("alice"_n));
+   BOOST_REQUIRE_EQUAL(success(), retire("alice"_n, asset::from_string("10.00000000 GLON"), "test"));
+   BOOST_REQUIRE_EQUAL(success(), destroyglon("alice"_n));
+   BOOST_CHECK(get_stats("8,GLON").is_null());
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("GLON token does not exist"), destroyglon("alice"_n));
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE( glon_receipt_transfer_remains_restricted, eosio_token_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), create("alice"_n, asset::from_string("100.00000000 GLON")));
+   BOOST_REQUIRE_EQUAL(success(), issue("alice"_n, asset::from_string("10.00000000 GLON"), "test"));
+   BOOST_REQUIRE_EQUAL(success(), transfer("alice"_n, "bob"_n,
+                                          asset::from_string("1.00000000 GLON"), "test"));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("GLON is non-transferable; only issuer mint and redemption transfers are allowed"),
+                       transfer("bob"_n, "carol"_n,
+                                asset::from_string("1.00000000 GLON"), "test"));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("GLON transfers require issuer authorization"),
+                       transfer("bob"_n, "alice"_n,
+                                asset::from_string("1.00000000 GLON"), "test"));
+} FC_LOG_AND_RETHROW()
 
 BOOST_FIXTURE_TEST_CASE( create_tests, eosio_token_tester ) try {
 

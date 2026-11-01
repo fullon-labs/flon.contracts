@@ -93,6 +93,14 @@ void token::transfer( const name&    from,
     stats statstable( get_self(), sym.raw() );
     const auto& st = statstable.get( sym.raw() );
 
+    // Preserve the mainnet GLON receipt restriction until its retired stat row
+    // has been removed. Other token transfers keep their existing behavior.
+    if( sym == symbol_code("GLON") ) {
+       check( from == st.issuer || to == st.issuer,
+              "GLON is non-transferable; only issuer mint and redemption transfers are allowed" );
+       check( has_auth(st.issuer), "GLON transfers require issuer authorization" );
+    }
+
     require_recipient( from );
     require_recipient( to );
 
@@ -161,6 +169,16 @@ void token::close( const name& owner, const symbol& symbol )
    check( it != acnts.end(), "Balance row already deleted or never existed. Action won't have any effect." );
    check( it->balance.amount == 0, "Cannot close because the balance is not zero." );
    acnts.erase( it );
+}
+
+void token::destroyglon()
+{
+    stats statstable( get_self(), symbol_code("GLON").raw() );
+    auto existing = statstable.find( symbol_code("GLON").raw() );
+    check( existing != statstable.end(), "GLON token does not exist" );
+    require_auth( existing->issuer );
+    check( existing->supply.amount == 0, "GLON supply must be zero" );
+    statstable.erase( existing );
 }
 
 } /// namespace eosio
