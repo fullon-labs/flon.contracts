@@ -10,6 +10,24 @@
 
 
 namespace eosio {
+extern "C" {
+   __attribute__((eosio_wasm_import)) uint64_t get_approval_generation(uint64_t,uint64_t);
+   __attribute__((eosio_wasm_import)) int32_t check_msig_authorization(const char*,uint32_t,const char*,uint32_t,const char*,uint32_t);
+}
+
+static uint64_t current_generation(permission_level p) {
+   return get_approval_generation(p.actor.value,p.permission.value);
+}
+static uint64_t stored_generation(const multisig::generations& table,name proposal,permission_level p) {
+   auto row=table.find(proposal.value);
+   if(row!=table.end()) for(const auto& vote:row->votes) if(vote.level==p) return vote.generation;
+   return 0; // both old approval table versions have implicit generation zero
+}
+static void clear_generations(name self,name proposer,name proposal) {
+   multisig::generations table(self,proposer.value);
+   auto it=table.find(proposal.value);
+   if(it!=table.end()) table.erase(it);
+}
 
 #ifdef ENABLE_CONTRACT_VERSION
 DEFINE_VERSION_CONTRACT_CLASS("flon.msig", multisig)
@@ -24,10 +42,12 @@ std::vector<permission_level> get_approvals_and_adjust_table(name self, name pro
    auto approval_table_iter = approval_table.find( proposal_name.value );
    std::vector<permission_level> approvals_vector;
    multisig::invalidations invalidations_table( self, self.value );
+   multisig::generations tags(self,proposer.value);
 
    if ( approval_table_iter != approval_table.end() ) {
       approvals_vector.reserve( approval_table_iter->provided_approvals.size() );
       for ( const auto& permission : approval_table_iter->provided_approvals ) {
+         if(stored_generation(tags,proposal_name,permission.level)!=current_generation(permission.level)) continue;
          auto iter = invalidations_table.find( permission.level.actor.value );
          if ( iter == invalidations_table.end() || iter->last_invalidation_time < permission.time ) {
             approvals_vector.push_back(permission.level);
@@ -38,6 +58,7 @@ std::vector<permission_level> get_approvals_and_adjust_table(name self, name pro
       multisig::old_approvals old_approval_table( self, proposer.value );
       const auto& old_approvals_obj = old_approval_table.get( proposal_name.value, "proposal not found" );
       for ( const auto& permission : old_approvals_obj.provided_approvals ) {
+         if(stored_generation(tags,proposal_name,permission)!=current_generation(permission)) continue;
          auto iter = invalidations_table.find( permission.actor.value );
          if ( iter == invalidations_table.end() ) {
             approvals_vector.push_back( permission );
@@ -70,7 +91,7 @@ void multisig::propose( name proposer,
    check( proptable.find( proposal_name.value ) == proptable.end(), "proposal with the same name exists" );
 
    auto packed_requested = pack(requested);
-   auto res =  check_transaction_authorization(
+   auto res =  check_msig_authorization(
                   trx_pos, size,
                   (const char*)0, 0,
                   packed_requested.data(), packed_requested.size()
@@ -110,29 +131,54 @@ void multisig::approve( name proposer, name proposal_name, permission_level leve
       assert_sha256( prop.packed_transaction.data(), prop.packed_transaction.size(), *proposal_hash );
    }
 
+   generations tags(get_self(),proposer.value);
+   uint64_t gen=current_generation(level);
+   bool stale=stored_generation(tags,proposal_name,level)!=gen;
+   // Before counting this approval, evaluate the *remaining* current quorum.
+   // Reset a running delay if the old approvals no longer establish it.
+   if(prop.earliest_exec_time.has_value() && prop.earliest_exec_time->has_value() &&
+      !trx_is_authorized(get_approvals_and_adjust_table(get_self(),proposer,proposal_name,[](auto&&,auto&&){}),prop.packed_transaction))
+      proptable.modify(prop,same_payer,[](auto& p){p.earliest_exec_time.emplace();});
+
    approvals apptable( get_self(), proposer.value );
    auto apps_it = apptable.find( proposal_name.value );
    if ( apps_it != apptable.end() ) {
       auto itr = std::find_if( apps_it->requested_approvals.begin(), apps_it->requested_approvals.end(), [&](const approval& a) { return a.level == level; } );
-      check( itr != apps_it->requested_approvals.end(), "approval is not on the list of requested approvals" );
-
-      apptable.modify( apps_it, proposer, [&]( auto& a ) {
+      if(itr==apps_it->requested_approvals.end()) {
+         auto prev=std::find_if(apps_it->provided_approvals.begin(),apps_it->provided_approvals.end(),[&](const auto& a){return a.level==level;});
+         check(stale && prev!=apps_it->provided_approvals.end(),"approval is not on the list of requested approvals");
+         auto index=prev-apps_it->provided_approvals.begin();
+         apptable.modify(apps_it,same_payer,[&](auto& a){a.provided_approvals[index].time=current_time_point();});
+      } else {
+         apptable.modify( apps_it, proposer, [&]( auto& a ) {
             a.provided_approvals.push_back( approval{ level, current_time_point() } );
             a.requested_approvals.erase( itr );
          });
+      }
    } else {
       old_approvals old_apptable( get_self(), proposer.value );
       auto& apps = old_apptable.get( proposal_name.value, "proposal not found" );
 
       auto itr = std::find( apps.requested_approvals.begin(), apps.requested_approvals.end(), level );
-      check( itr != apps.requested_approvals.end(), "approval is not on the list of requested approvals" );
-
-      old_apptable.modify( apps, proposer, [&]( auto& a ) {
+      if(itr==apps.requested_approvals.end()) {
+         check(stale && std::find(apps.provided_approvals.begin(),apps.provided_approvals.end(),level)!=apps.provided_approvals.end(),
+               "approval is not on the list of requested approvals");
+      } else {
+         old_apptable.modify( apps, proposer, [&]( auto& a ) {
             a.provided_approvals.push_back( level );
             a.requested_approvals.erase( itr );
          });
+      }
    }
 
+   if(gen) {
+      auto tag=tags.find(proposal_name.value);
+      if(tag==tags.end()) tags.emplace(level.actor,[&](auto& row){row.proposal_name=proposal_name;row.votes.push_back({level,gen});});
+      else tags.modify(tag,level.actor,[&](auto& row){
+         for(auto& vote:row.votes) if(vote.level==level){vote.generation=gen;return;}
+         row.votes.push_back({level,gen});
+      });
+   }
    transaction_header trx_header = get_trx_header(prop.packed_transaction.data(), prop.packed_transaction.size());
 
    if( prop.earliest_exec_time.has_value() ) {
@@ -200,6 +246,7 @@ void multisig::cancel( name proposer, name proposal_name, name canceler ) {
       check( unpack<transaction_header>( prop.packed_transaction ).expiration < eosio::time_point_sec(current_time_point()), "cannot cancel until expiration" );
    }
    proptable.erase(prop);
+   clear_generations(get_self(),proposer,proposal_name);
 
    //remove from new table
    approvals apptable( get_self(), proposer.value );
@@ -244,6 +291,7 @@ void multisig::exec( name proposer, name proposal_name, name executer ) {
    }
 
    proptable.erase(prop);
+   clear_generations(get_self(),proposer,proposal_name);
 }
 
 void multisig::invalidate( name account ) {
@@ -271,7 +319,7 @@ transaction_header get_trx_header(const char* ptr, size_t sz) {
 
 bool trx_is_authorized(const std::vector<permission_level>& approvals, const std::vector<char>& packed_trx) {
    auto packed_approvals = pack(approvals);
-   return check_transaction_authorization(
+   return check_msig_authorization(
              packed_trx.data(), packed_trx.size(),
              (const char*)0, 0,
              packed_approvals.data(), packed_approvals.size()

@@ -144,6 +144,13 @@ namespace eosio {
       uint64_t primary_key()const { return proposal_name.value; }
    };
    typedef eosio::multi_index< "approvals2"_n, approvals_info > approvals;
+   struct tagged_vote { permission_level level; uint64_t generation; };
+   struct [[eosio::table, eosio::contract("flon.msig")]] vote_generations {
+      name proposal_name;
+      std::vector<tagged_vote> votes;
+      uint64_t primary_key() const { return proposal_name.value; }
+   };
+   using generations = eosio::multi_index<"votegens"_n,vote_generations>;
 
    struct [[eosio::table, eosio::contract("flon.msig")]] invalidation {
          name         account;
