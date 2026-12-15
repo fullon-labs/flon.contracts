@@ -417,6 +417,10 @@ void system_contract::advance_gas_settlement(uint32_t current_slot) {
    const uint64_t current_epoch = uint64_t(current_slot) / config.epoch_slots;
    if (auto_state.next_epoch >= current_epoch) return;
 
+   // Keep current block accounting when the next historical epoch needs recovery.
+   const gas_epoch_configs epoch_configs(get_self(), get_self().value);
+   if (epoch_configs.find(auto_state.next_epoch) == epoch_configs.end()) return;
+
    gas_settlements settlements(get_self(), get_self().value);
    auto settlement = settlements.find(auto_state.next_epoch);
    if (settlement == settlements.end()) {
