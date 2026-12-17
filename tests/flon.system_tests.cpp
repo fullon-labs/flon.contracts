@@ -313,6 +313,186 @@ BOOST_FIXTURE_TEST_CASE( epoch_boundary_materializes_pending_voter_state, eosio_
                        producer_info["total_votes"].as_int64());
 } FC_LOG_AND_RETHROW()
 
+BOOST_FIXTURE_TEST_CASE( seal_epoch_discards_orphaned_vote_delta, eosio_system_tester ) try {
+   const name system = config::system_account_name;
+   const name reward = "voter.reward"_n;
+   const name producer = "producer1111"_n;
+   const name voter = "alice1111111"_n;
+   const name orphan = "orphan"_n;
+   const auto stake = core_sym::from_string("100.0000");
+   setup_producer_accounts({producer});
+   BOOST_REQUIRE_EQUAL(success(), regproducer(producer));
+   issue_and_transfer(voter, stake, system);
+   BOOST_REQUIRE_EQUAL(success(), setprodcfg());
+   BOOST_REQUIRE_EQUAL(success(), addvote(voter, stake));
+   BOOST_REQUIRE_EQUAL(success(), vote(voter, {producer}));
+   produce_block();
+   const auto data = fc::raw::pack(std::make_tuple(orphan, int64_t{1}));
+   if (control->is_building_block()) control->abort_block();
+   for (auto* node : {control.get(), validating_node.get()}) {
+      auto& db = node->mutable_db();
+      for (const auto account : {system, reward}) {
+         const auto& table = db.get<eosio::chain::table_id_object, eosio::chain::by_code_scope_table>(
+            boost::make_tuple(account, account, "votedeltas"_n));
+         db.create<eosio::chain::key_value_object>([&](auto& row) {
+            row.t_id = table.id;
+            row.primary_key = orphan.to_uint64_t();
+            row.payer = account;
+            row.value.assign(data.data(), data.size());
+         });
+         db.modify(table, [](auto& row) { ++row.count; });
+      }
+   }
+   produce_block(fc::hours(2));
+   produce_blocks(100);
+   for (const auto account : {system, reward}) {
+      BOOST_CHECK(get_row_by_account(account, account, "votedeltas"_n, orphan).empty());
+      BOOST_CHECK(get_row_by_account(account, account, "pendingvote"_n, voter).empty());
+   }
+   BOOST_CHECK_EQUAL(stake.get_amount(), get_producer_info(producer)["total_votes"].as_int64());
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE( historical_mixed_vote_deltas, eosio_system_tester ) try {
+   const name system = config::system_account_name, reward = "voter.reward"_n;
+   const name voter = "alice1111111"_n, good = "producer1111"_n;
+   const name placeholder = "producer2222"_n, missing = "unknownbp"_n;
+   const auto stake = core_sym::from_string("100.0000");
+   setup_producer_accounts({good, placeholder});
+   BOOST_REQUIRE_EQUAL(success(), regproducer(good));
+   BOOST_REQUIRE_EQUAL(success(), regproducer(placeholder));
+   issue_and_transfer(voter, stake, system);
+   BOOST_REQUIRE_EQUAL(success(), setprodcfg());
+   BOOST_REQUIRE_EQUAL(success(), addvote(voter, stake));
+   BOOST_REQUIRE_EQUAL(success(), vote(voter, {good, placeholder}));
+   produce_block();
+
+   // Reconstruct a legacy equal split in both databases after the vote block
+   // has been applied. Change only the second target, retaining the original delta.
+   if (control->is_building_block()) control->abort_block();
+   for (auto* node : {control.get(), validating_node.get()}) {
+      auto& db = node->mutable_db();
+      for (const auto account : {system, reward}) {
+         for (const auto table : {"pendingvote"_n, "votedeltas"_n}) {
+            const bool delta = table == "votedeltas"_n;
+            const auto& tid = db.get<table_id_object, by_code_scope_table>(
+               boost::make_tuple(account, account, table));
+            const auto& kv = db.get<key_value_object, by_scope_primary>(
+               boost::make_tuple(tid.id, (delta ? placeholder : voter).to_uint64_t()));
+            auto bytes = std::string(kv.value.data(), kv.value.size());
+            const auto before = fc::raw::pack(placeholder);
+            const auto after = fc::raw::pack(missing);
+            const auto pos = bytes.find(before.data(), 0, before.size());
+            BOOST_REQUIRE_NE(pos, std::string::npos);
+            bytes.replace(pos, before.size(), after.data(), after.size());
+            db.modify(kv, [&](auto& row) {
+               if (delta) row.primary_key = missing.to_uint64_t();
+               row.value.assign(bytes.data(), bytes.size());
+            });
+         }
+      }
+   }
+   abi_def abi;
+   BOOST_REQUIRE(abi_serializer::to_abi(get_account(reward).abi, abi));
+   abi_serializer ser;
+   ser.set_abi(abi, abi_serializer::create_yield_function(abi_serializer_max_time));
+   auto verify = [&](int64_t expected) {
+      for (const auto account : {system, reward}) {
+         for (auto target : {missing, good, placeholder})
+            BOOST_CHECK(get_row_by_account(account, account, "votedeltas"_n, target).empty());
+         BOOST_CHECK(get_row_by_account(account, account, "pendingvote"_n, voter).empty());
+         const auto data = get_row_by_account(account, account, "voteallocs"_n, voter);
+         if (expected) {
+            const auto exact = fc::raw::pack(std::make_tuple(voter, fc::unsigned_int(1), good, expected));
+            BOOST_CHECK(data == exact);
+         } else BOOST_CHECK(data.empty());
+      }
+      BOOST_CHECK_EQUAL(get_voter_info(voter)["votes"].as_int64(), stake.get_amount());
+      BOOST_CHECK_EQUAL(get_producer_info(good)["total_votes"].as_int64(), expected);
+      const auto data = get_row_by_account(reward, reward, "producers"_n, good);
+      const auto prod = ser.binary_to_variant("producer", data,
+         abi_serializer::create_yield_function(abi_serializer_max_time));
+      BOOST_CHECK_EQUAL(prod["votes"].as_int64(), expected);
+   };
+   produce_block(fc::hours(2));
+   produce_blocks(100);
+   verify(stake.get_amount() / 2);
+   BOOST_REQUIRE_EQUAL(success(), vote(voter, {}));
+   produce_block(fc::hours(2));
+   produce_blocks(100);
+   verify(0);
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE( checkpoint_claim_during_vote_switch, eosio_system_tester ) try {
+   const name sys = config::system_account_name, rw = "voter.reward"_n;
+   const name bp = "producer1111"_n, alice = "alice1111111"_n, bob = "bob111111111"_n;
+   const auto stake = core_sym::from_string("100.0000");
+   setup_producer_accounts({bp});
+   BOOST_REQUIRE_EQUAL(success(), regproducer(bp));
+   set_authority(rw, config::active_name, authority(1,
+      {key_weight{get_public_key(rw, "active"), 1}},
+      {permission_level_weight{{rw, config::eosio_code_name}, 1}}));
+   BOOST_REQUIRE_EQUAL(success(), setprodcfg());
+   for (auto v : {alice, bob}) {
+      issue_and_transfer(v, stake, sys);
+      BOOST_REQUIRE_EQUAL(success(), addvote(v, stake));
+      BOOST_REQUIRE_EQUAL(success(), vote(v, {bp}));
+   }
+   auto advance = [&]() {
+      produce_block(fc::hours(2));
+      produce_blocks(100);
+      auto cursor = [&](name code, name table) {
+         const auto data = get_row_by_account(code, code, table, table);
+         BOOST_REQUIRE(!data.empty());
+         return fc::raw::unpack<uint64_t>(data);
+      };
+      auto e = cursor(rw, "epochstate"_n);
+      BOOST_REQUIRE_EQUAL(e, cursor(sys, "rewardepoch"_n));
+      std::cout << "matched cursors " << e << " LIB " << control->last_irreversible_block_num() << std::endl;
+      return e;
+   };
+   const auto epoch = advance();
+   BOOST_REQUIRE_EQUAL(get_producer_info(bp)["total_votes"].as_int64(), 2*stake.get_amount());
+   auto fund = [&](const char* n) {
+      base_tester::push_action("flon.token"_n, "transfer"_n, sys,
+         mvo()("from",sys)("to",rw)("quantity",core_sym::from_string(n))("memo",bp.to_string()));
+   };
+   auto claim = [&](name v, int64_t expected) {
+      auto before = get_balance(v).get_amount();
+      auto call = [&]() {
+         base_tester::push_action(rw, "claimrewards"_n, v, mvo()("caller",v)("voter",v)("max_steps",30));
+      };
+      call();
+      auto paid = get_balance(v).get_amount()-before;
+      std::cout << v << " expected " << expected << " paid " << paid << " pool " << get_balance(rw).get_amount() << std::endl;
+      BOOST_REQUIRE_EQUAL(paid, expected);
+      produce_block();
+      BOOST_CHECK_EXCEPTION(call(), fc::exception, [](const auto& e) {
+         return e.to_detail_string().find("all rewards claimed") != std::string::npos;
+      });
+      BOOST_CHECK_EQUAL(get_balance(v).get_amount(), before+expected);
+   };
+   const auto start = get_balance(rw).get_amount();
+   fund("10.0000");
+   BOOST_REQUIRE_EQUAL(success(), vote(alice, {}));
+   auto step = [&]() {
+      base_tester::push_action(rw, "sealepoch"_n, sys, mvo()("epoch_id",epoch)("max_steps",1));
+   };
+   step(); // save the index
+   produce_block();
+   BOOST_REQUIRE(!get_row_by_account(rw, name(epoch+1), "epochindex"_n, bp).empty());
+   step(); // apply the decrease, leaving the voter pending
+   BOOST_REQUIRE(!get_row_by_account(rw, rw, "pendingvote"_n, alice).empty());
+   fund("7.0000");
+   claim(alice, 50000);
+   BOOST_REQUIRE_EQUAL(get_balance(rw).get_amount()-start, 120000);
+   BOOST_REQUIRE_GT(advance(), epoch);
+   BOOST_CHECK(get_row_by_account(rw,rw,"pendingvote"_n,alice).empty());
+   BOOST_CHECK(get_row_by_account(sys,sys,"pendingvote"_n,alice).empty());
+   BOOST_CHECK_EQUAL(get_producer_info(bp)["total_votes"].as_int64(), stake.get_amount());
+   claim(bob, 120000);
+   BOOST_CHECK_EQUAL(get_balance(rw).get_amount(), start);
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( producer_register_unregister, eosio_system_tester ) try {
    issue_and_transfer( "alice1111111", core_sym::from_string("1000.0000"),  config::system_account_name );
 
