@@ -15,6 +15,12 @@ using namespace eosio;
 
 static constexpr name ACTIVE_PERM       = "active"_n;
 
+static bool has_system_producer(name producer) {
+   return eosio::internal_use_do_not_use::db_find_i64(
+      SYSTEM_CONTRACT.value, SYSTEM_CONTRACT.value, "producers"_n.value, producer.value) >= 0;
+}
+
+
 struct flon_token {
       void transfer( const name&    from,
                      const name&    to,
@@ -82,6 +88,7 @@ void voter_reward::init( const symbol& core_symbol ) {
 void voter_reward::regproducer( const name& producer ) {
    check_init();
 
+   require_auth(SYSTEM_CONTRACT);
    require_auth(producer);
 
    check(is_account(producer), "producer account not found");
@@ -276,12 +283,14 @@ void voter_reward::sealepoch(uint64_t epoch_id, uint16_t max_steps) {
       auto delta_itr = seal.cursor.value
          ? _producer_delta_tbl.upper_bound(seal.cursor.value) : _producer_delta_tbl.begin();
       while (delta_itr != _producer_delta_tbl.end() && processed < max_steps) {
-         auto prod_itr = _producer_tbl.find(delta_itr->producer.value);
-         CHECK(prod_itr != _producer_tbl.end(), "producer not found")
-         _producer_tbl.modify(prod_itr, same_payer, [&](auto& producer) {
-            producer.votes += delta_itr->votes_delta;
-            CHECK(producer.votes >= 0, "producer votes can not be negative")
-         });
+         if (has_system_producer(delta_itr->producer)) {
+            auto prod_itr = _producer_tbl.find(delta_itr->producer.value);
+            CHECK(prod_itr != _producer_tbl.end(), "producer not found")
+            _producer_tbl.modify(prod_itr, same_payer, [&](auto& producer) {
+               producer.votes += delta_itr->votes_delta;
+               CHECK(producer.votes >= 0, "producer votes can not be negative")
+            });
+         }
          delta_itr = _producer_delta_tbl.erase(delta_itr);
          ++processed;
       }
@@ -324,6 +333,7 @@ void voter_reward::claim_rewards( const name& voter, uint16_t max_steps ) {
    auto voter_itr = _voter_tbl.find(voter.value);
    check(voter_itr != _voter_tbl.end(), "voter info not found");
 
+   const auto pending = _pending_vote_tbl.find(voter.value);
    asset payout(0, core_symbol());
    _voter_tbl.modify(voter_itr, same_payer, [&]( auto& v) {
       if (voter_itr->votes > 0) {
@@ -337,11 +347,19 @@ void voter_reward::claim_rewards( const name& voter, uint16_t max_steps ) {
             CHECK(prod_itr != _producer_tbl.end(), "producer not found")
             CHECK(prod_itr->rewards_per_vote >= position.second.last_rewards_per_vote,
                   "last_rewards_per_vote invalid")
-            const int128_t delta = prod_itr->rewards_per_vote -
-                                   position.second.last_rewards_per_vote;
+            auto claim_index = prod_itr->rewards_per_vote;
+            if (pending != _pending_vote_tbl.end()) {
+               epoch_index::table checkpoint(get_self(), pending->activation_epoch);
+               const auto boundary = checkpoint.find(position.first.value);
+               if (boundary != checkpoint.end()) {
+                  claim_index = std::max(position.second.last_rewards_per_vote,
+                                         std::min(claim_index, boundary->rewards_per_vote));
+               }
+            }
+            const int128_t delta = claim_index - position.second.last_rewards_per_vote;
             const int64_t weight = allocation_weight(exact_weights, position.first);
             if (delta == 0 || weight == 0) {
-               position.second.last_rewards_per_vote = prod_itr->rewards_per_vote;
+               position.second.last_rewards_per_vote = claim_index;
                continue;
             }
             if (processed >= max_steps) break;
@@ -353,7 +371,7 @@ void voter_reward::claim_rewards( const name& voter, uint16_t max_steps ) {
                producer.allocated_rewards += reward;
                producer.update_at = now;
             });
-            position.second.last_rewards_per_vote = prod_itr->rewards_per_vote;
+            position.second.last_rewards_per_vote = claim_index;
             v.unclaimed_rewards += reward;
             ++processed;
          }
@@ -419,16 +437,24 @@ void voter_reward::materialize_pending(const name& voter) {
    for (const auto& item : voter_itr->producers) current_producers.push_back(item.first);
    const auto old_allocations = target_allocations(voter, current_producers,
                                                    voter_itr->votes, false);
+   auto producers = pending_itr->producers;
+   producers.erase(std::remove_if(producers.begin(), producers.end(), [](name producer) {
+      return !has_system_producer(producer);
+   }), producers.end());
+   auto allocations = target_allocations(voter, pending_itr->producers, pending_itr->votes, true);
+   allocations.erase(std::remove_if(allocations.begin(), allocations.end(), [](const auto& entry) {
+      return !has_system_producer(entry.producer);
+   }), allocations.end());
    _voter_tbl.modify(voter_itr, same_payer, [&](auto& v) {
+      auto previous_positions = v.producers;
+
       const int64_t old_weight = v.producers.empty()
                                    ? 0 : v.votes / static_cast<int64_t>(v.producers.size());
       for (auto& old_position : v.producers) {
          auto checkpoint_itr = checkpoint.find(old_position.first.value);
          CHECK(checkpoint_itr != checkpoint.end(), "missing reward epoch checkpoint")
-         CHECK(checkpoint_itr->rewards_per_vote >= old_position.second.last_rewards_per_vote,
-               "invalid reward epoch checkpoint")
-         const int128_t delta = checkpoint_itr->rewards_per_vote -
-                                old_position.second.last_rewards_per_vote;
+         const int128_t delta = std::max<int128_t>(
+            0, checkpoint_itr->rewards_per_vote - old_position.second.last_rewards_per_vote);
          const int64_t position_weight = allocation_weight(old_allocations,
                                                            old_position.first);
          if (position_weight > 0 && delta > 0) {
@@ -446,27 +472,30 @@ void voter_reward::materialize_pending(const name& voter) {
 
       v.votes = pending_itr->votes;
       v.producers.clear();
-      for (const auto& producer : pending_itr->producers) {
+      for (const auto& producer : producers) {
          auto checkpoint_itr = checkpoint.find(producer.value);
          CHECK(checkpoint_itr != checkpoint.end(), "missing reward epoch checkpoint")
-         v.producers[producer].last_rewards_per_vote = checkpoint_itr->rewards_per_vote;
+         const auto previous = previous_positions.find(producer);
+         v.producers[producer].last_rewards_per_vote = previous == previous_positions.end()
+            ? checkpoint_itr->rewards_per_vote
+            : std::max(checkpoint_itr->rewards_per_vote, previous->second.last_rewards_per_vote);
       }
       v.update_at = current_time_point();
    });
    auto pending_allocation_itr = _pending_allocations_tbl.find(voter.value);
    auto active_allocation_itr = _voter_allocations_tbl.find(voter.value);
-   if (pending_allocation_itr != _pending_allocations_tbl.end()) {
+   if (pending_allocation_itr != _pending_allocations_tbl.end() || producers != pending_itr->producers) {
       if (active_allocation_itr == _voter_allocations_tbl.end()) {
-         _voter_allocations_tbl.emplace(voter, [&](auto& row) {
+         _voter_allocations_tbl.emplace(pending_allocation_itr == _pending_allocations_tbl.end() ? get_self() : voter, [&](auto& row) {
             row.owner = voter;
-            row.allocations = pending_allocation_itr->allocations;
+            row.allocations = allocations;
          });
       } else {
          _voter_allocations_tbl.modify(active_allocation_itr, same_payer, [&](auto& row) {
-            row.allocations = pending_allocation_itr->allocations;
+            row.allocations = allocations;
          });
       }
-      _pending_allocations_tbl.erase(pending_allocation_itr);
+      if (pending_allocation_itr != _pending_allocations_tbl.end()) _pending_allocations_tbl.erase(pending_allocation_itr);
    } else if (active_allocation_itr != _voter_allocations_tbl.end()) {
       _voter_allocations_tbl.erase(active_allocation_itr);
    }

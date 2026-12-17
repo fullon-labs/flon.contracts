@@ -626,6 +626,8 @@ namespace eosiosystem {
       // Added at the tail as a binary extension so rows written by the
       // pre-reward-gating contract retain their serialized field offsets.
       binary_extension<uint64_t> first_reward_epoch;
+      // A paused configuration keeps its epoch numbering until this epoch settles.
+      binary_extension<uint64_t> settlement_end_epoch;
    };
    using gas_reward_config_singleton = eosio::singleton<"gasrewcfg"_n, gas_reward_config>;
 
@@ -707,6 +709,29 @@ namespace eosiosystem {
       bool initialized = false;
    };
    using gas_auto_state_singleton = eosio::singleton<"gasautostate"_n, gas_auto_state>;
+
+   struct [[eosio::table("gasrwhold"), eosio::contract("flon.system")]] gas_reward_hold {
+      uint64_t epoch_id;
+   };
+   using gas_reward_hold_singleton = eosio::singleton<"gasrwhold"_n, gas_reward_hold>;
+
+   struct gas_recovery_stat {
+      name owner;
+      uint8_t role;
+      uint32_t produced;
+      uint32_t missed;
+      uint32_t longest_missed;
+      uint64_t idle_skipped;
+      EOSLIB_SERIALIZE(gas_recovery_stat, (owner)(role)(produced)(missed)(longest_missed)(idle_skipped))
+   };
+
+   struct [[eosio::table, eosio::contract("flon.system")]] gas_recovery {
+      uint64_t epoch_id;
+      checksum256 evidence;
+      uint64_t primary_key() const { return epoch_id; }
+   };
+   using gas_recoveries = eosio::multi_index<"gasrecovery"_n, gas_recovery>;
+
 
    /**
     * The `flon.system` smart contract is provided by `block.one` as a sample system contract, and it defines the structures and actions needed for blockchain's core functionality.
@@ -820,6 +845,10 @@ namespace eosiosystem {
           */
          [[eosio::action]]
          void setrwdcfg( const time_point& start_time );
+
+         // Append a duration change at the next reward epoch boundary.
+         [[eosio::action]]
+         void setrwdlen( uint64_t first_epoch_id, uint32_t epoch_seconds );
 
          #endif//ENABLE_VOTING_PRODUCER
 
@@ -1268,6 +1297,11 @@ namespace eosiosystem {
          [[eosio::action]]
          void setgasrwcfg(bool enabled, uint32_t epoch_slots, uint16_t active_min_bp,
                           uint16_t pool_bp, uint16_t active_share_bp);
+
+         [[eosio::action]] void skipgasepoch(uint64_t epoch_id);
+         [[eosio::action]] void setgasrwhold(uint64_t epoch_id, bool hold);
+         [[eosio::action]] void restoregas(uint64_t epoch_id, uint64_t gas_value, bool append,
+                                           checksum256 evidence, std::vector<gas_recovery_stat> rows);
 
          [[eosio::action]] void resolveincdt(uint64_t epoch_id, bool proceed);
 

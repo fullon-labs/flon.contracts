@@ -3,6 +3,7 @@
 #include <gas.reward/gas.reward.hpp>
 
 #include <algorithm>
+#include <limits>
 
 namespace eosiosystem {
 
@@ -35,36 +36,51 @@ void system_contract::setgasrwcfg(bool enabled, uint32_t epoch_slots,
          active_share_bp <= basis_points,
          "basis point value exceeds 10000");
    gas_reward_config_singleton config(get_self(), get_self().value);
+   gas_auto_state_singleton auto_state(get_self(), get_self().value);
+   const uint32_t current_slot = eosio::current_block_time().slot;
    if (config.exists()) {
-      const auto old = config.get();
+      auto old = config.get();
+      const bool same_config = epoch_slots == old.epoch_slots && active_min_bp == old.active_min_bp &&
+                               pool_bp == old.pool_bp && active_share_bp == old.active_share_bp;
       if (old.enabled) {
          check(!enabled, "disable gas rewards before changing configuration");
-         check(epoch_slots == old.epoch_slots && active_min_bp == old.active_min_bp &&
-               pool_bp == old.pool_bp &&
-               active_share_bp == old.active_share_bp,
-               "configuration cannot change while enabled");
-      } else if (enabled && epoch_slots != old.epoch_slots) {
-         // A disabled configuration may move to the governed hourly cadence.
-         // Historical epochs retain their own gasepochcfg rows; the new
-         // absolute-slot epoch numbering starts strictly after re-enablement.
+         check(same_config, "configuration cannot change while enabled");
+         if (old.first_reward_epoch.has_value()) {
+            if (old.last_accounted_slot < current_slot) accumulate_gas_node_stats(current_slot);
+            old = config.get();
+            const gas_epoch_configs epochs(get_self(), get_self().value);
+            const gas_epoch_meters meters(get_self(), get_self().value);
+            const auto newest_config = epochs.rbegin();
+            const auto newest_meter = meters.rbegin();
+            const uint64_t last_config_epoch = newest_config == epochs.rend() ? 0 : newest_config->epoch_id;
+            const uint64_t last_meter_epoch = newest_meter == meters.rend() ? 0 : newest_meter->epoch_id;
+            old.settlement_end_epoch = std::max(last_config_epoch, last_meter_epoch);
+         }
+         old.enabled = false;
+         config.set(old, get_self());
+         return;
+      }
+      if (old.settlement_end_epoch.has_value()) {
+         if (!enabled) {
+            check(same_config, "configuration cannot change while settlement is pending");
+            return;
+         }
+         const auto state = auto_state.exists() ? auto_state.get() : gas_auto_state{};
+         check(state.initialized && state.next_epoch > old.settlement_end_epoch.value(),
+               "settle outstanding gas epochs before enabling rewards");
+      }
+      if (enabled && epoch_slots != old.epoch_slots) {
          check(epoch_slots == reward_epoch_slots,
                "gas reward epoch migration must use the one-hour cadence");
       }
    }
 
-   const uint64_t first_reward_epoch = enabled
-      ? uint64_t(eosio::current_block_time().slot) / epoch_slots + 1
-      : 0;
+   const uint64_t first_reward_epoch = enabled ? uint64_t(current_slot) / epoch_slots + 1 : 0;
    gas_reward_config next{enabled, epoch_slots, active_min_bp, 0,
                           pool_bp, active_share_bp, 0,
                           0, 0, gas_accounting_version, first_reward_epoch};
    config.set(next, get_self());
-   gas_auto_state_singleton auto_state(get_self(), get_self().value);
-   if (enabled) {
-      auto_state.set({first_reward_epoch, true}, get_self());
-   } else if (auto_state.exists()) {
-      auto_state.remove();
-   }
+   if (enabled) auto_state.set({first_reward_epoch, true}, get_self());
 }
 
 void system_contract::ensure_gas_epoch_roles(uint64_t epoch_id,
@@ -213,7 +229,7 @@ void system_contract::accumulate_gas_slot_stats(
 
 void system_contract::beginsettle(uint64_t epoch_id) {
    gas_reward_config_singleton config_table(get_self(), get_self().value);
-   check(config_table.exists() && config_table.get().enabled, "gas rewards are disabled");
+   check(config_table.exists(), "missing gas reward configuration");
    const auto config = config_table.get();
    check(epoch_id < eosio::current_block_time().slot / config.epoch_slots, "epoch has not ended");
    gas_epoch_configs epoch_configs(get_self(), get_self().value);
@@ -400,11 +416,159 @@ void system_contract::finalizeepoch(uint64_t epoch_id) {
    settlements.modify(settlement, eosio::same_payer, [&](auto& row) { row.finalized = true; });
 }
 
+void system_contract::skipgasepoch(uint64_t epoch_id) {
+   require_auth(get_self());
+
+   gas_reward_config_singleton config_table(get_self(), get_self().value);
+   check(config_table.exists(), "missing gas reward configuration");
+   const auto config = config_table.get();
+   check((config.enabled || config.settlement_end_epoch.has_value()) && config.first_reward_epoch.has_value(),
+         "gas rewards are not initialized");
+   check(epoch_id < uint64_t(eosio::current_block_time().slot) / config.epoch_slots, "epoch is still open");
+
+   gas_auto_state_singleton cursor(get_self(), get_self().value);
+   auto state = cursor.get();
+   check(state.initialized && state.next_epoch == epoch_id, "epoch is not at settlement cursor");
+
+   gas_epoch_configs configs(get_self(), get_self().value);
+   gas_epoch_meters meters(get_self(), get_self().value);
+   gas_node_stats stats(get_self(), epoch_id);
+   gas_settlements settlements(get_self(), get_self().value);
+   check(configs.find(epoch_id) == configs.end() && meters.find(epoch_id) == meters.end() &&
+         stats.begin() == stats.end() && settlements.find(epoch_id) == settlements.end(),
+         "cannot skip epoch with gas reward records");
+
+   ++state.next_epoch;
+   cursor.set(state, get_self());
+}
+
+void system_contract::setgasrwhold(uint64_t epoch_id, bool hold) {
+   require_auth(get_self());
+
+   gas_reward_hold_singleton holds(get_self(), get_self().value);
+   if (!hold) {
+      check(holds.exists() && holds.get().epoch_id == epoch_id, "epoch is not on hold");
+      holds.remove();
+      return;
+   }
+
+   gas_auto_state_singleton cursor(get_self(), get_self().value);
+   const auto state = cursor.get();
+   check(state.initialized && epoch_id >= state.next_epoch, "epoch is before settlement cursor");
+   check(!holds.exists(), "a gas reward epoch is already on hold");
+   holds.set(gas_reward_hold{epoch_id}, get_self());
+}
+
+void system_contract::restoregas(uint64_t epoch_id, uint64_t gas_value, bool append,
+                                 checksum256 evidence, std::vector<gas_recovery_stat> rows) {
+   require_auth(get_self());
+
+   gas_reward_hold_singleton holds(get_self(), get_self().value);
+   gas_auto_state_singleton cursor(get_self(), get_self().value);
+   const auto state = cursor.get();
+   check(state.initialized && holds.exists() && holds.get().epoch_id == state.next_epoch &&
+         epoch_id >= state.next_epoch, "gas recovery requires a held settlement cursor");
+
+   gas_settlements settlements(get_self(), get_self().value);
+   gas_recoveries recoveries(get_self(), get_self().value);
+   check(settlements.find(epoch_id) == settlements.end(), "settlement already started");
+   check(recoveries.find(epoch_id) == recoveries.end(), "epoch already restored");
+   check(evidence != checksum256{}, "recovery evidence hash is required");
+   check(!rows.empty() && rows.size() <= 21 + standby_target_seats, "invalid recovery row count");
+
+   gas_reward_config_singleton current(get_self(), get_self().value);
+   const auto config = current.get();
+   check(config.enabled && config.epoch_slots > 0, "gas rewards are disabled");
+   const auto current_epoch = uint64_t(eosio::current_block_time().slot) / config.epoch_slots;
+   check(epoch_id <= current_epoch && (append || epoch_id < current_epoch),
+         "open epochs require additive recovery");
+
+   gas_epoch_configs configs(get_self(), get_self().value);
+   auto epoch_config = configs.find(epoch_id);
+   if (epoch_config == configs.end()) {
+      check(!append, "additive recovery requires existing epoch configuration");
+      configs.emplace(get_self(), [&](auto& row) {
+         row.epoch_id = epoch_id;
+         row.epoch_slots = config.epoch_slots;
+         row.active_min_bp = config.active_min_bp;
+         row.pool_bp = config.pool_bp;
+         row.active_share_bp = config.active_share_bp;
+      });
+   } else {
+      check(epoch_config->epoch_slots == config.epoch_slots, "epoch length changed");
+   }
+
+   gas_epoch_meters meters(get_self(), get_self().value);
+   auto meter = meters.find(epoch_id);
+   const uint64_t old_gas = meter == meters.end() ? 0 : meter->gas_value;
+   check(append || gas_value >= old_gas, "recovery reduces recorded gas");
+   const auto max_gas = uint64_t(std::numeric_limits<int64_t>::max());
+   check(old_gas <= max_gas && gas_value <= max_gas - (append ? old_gas : 0), "gas recovery overflow");
+   const uint64_t restored_gas = gas_value + (append ? old_gas : 0);
+   if (meter == meters.end()) {
+      meters.emplace(get_self(), [&](auto& row) { row.epoch_id = epoch_id; row.gas_value = restored_gas; });
+   } else {
+      meters.modify(meter, eosio::same_payer, [&](auto& row) { row.gas_value = restored_gas; });
+   }
+
+   gas_node_stats stats(get_self(), epoch_id);
+   const bool has_existing_stats = stats.begin() != stats.end();
+   std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.owner < b.owner; });
+   for (auto it = stats.begin(); it != stats.end(); ++it) {
+      auto input = std::lower_bound(rows.begin(), rows.end(), it->owner,
+                                   [](const auto& row, name owner) { return row.owner < owner; });
+      check(input != rows.end() && input->owner == it->owner && input->role == it->role,
+            "recovery must preserve existing epoch roles");
+   }
+
+   const auto zero = asset(0, core_symbol());
+   name previous;
+   uint64_t total_slots = 0;
+   for (const auto& input : rows) {
+      check(input.owner > previous && eosio::is_account(input.owner), "duplicate or invalid producer");
+      previous = input.owner;
+      check(input.role == active_role || input.role == standby_role, "invalid gas reward role");
+      check(input.longest_missed <= input.missed && input.idle_skipped <= config.epoch_slots,
+            "invalid recovered slot counters");
+      auto stat = stats.find(input.owner.value);
+      check(!has_existing_stats || stat != stats.end(), "recovery cannot add roles to an existing epoch");
+
+      gas_epoch_claims_table claims(get_self(), input.owner.value);
+      check(claims.find(epoch_id) == claims.end(), "existing gas epoch claim");
+      const auto assign = [&](auto& row) {
+         const uint64_t produced = uint64_t(input.produced) + (append ? row.produced : 0);
+         const uint64_t missed = uint64_t(input.missed) + (append ? row.missed : 0);
+         const uint64_t idle = input.idle_skipped + (append ? row.idle_skipped.value_or(uint64_t{0}) : 0);
+         const uint32_t streak = append ? std::max(row.longest_missed, input.longest_missed) : input.longest_missed;
+         check(append || (produced >= row.produced && missed >= row.missed &&
+                          idle >= row.idle_skipped.value_or(uint64_t{0}) && streak >= row.longest_missed),
+               "recovery reduces recorded node statistics");
+         total_slots += produced + missed + idle;
+         check(total_slots <= config.epoch_slots, "recovered slot totals exceed epoch");
+         row.produced = produced;
+         row.missed = missed;
+         row.expected = produced + missed;
+         row.idle_skipped = idle;
+         row.longest_missed = streak;
+      };
+      if (stat == stats.end()) {
+         stats.emplace(get_self(), [&](auto& row) {
+            row.owner = input.owner; row.role = input.role; row.allocated = zero;
+            assign(row);
+         });
+      } else {
+         stats.modify(stat, eosio::same_payer, assign);
+      }
+   }
+   recoveries.emplace(get_self(), [&](auto& row) { row.epoch_id = epoch_id; row.evidence = evidence; });
+}
+
 void system_contract::advance_gas_settlement(uint32_t current_slot) {
    gas_reward_config_singleton config_table(get_self(), get_self().value);
    if (!config_table.exists()) return;
    const auto config = config_table.get();
-   if (!config.enabled || !config.first_reward_epoch.has_value()) return;
+   if (!config.first_reward_epoch.has_value()) return;
+   if (!config.enabled && !config.settlement_end_epoch.has_value()) return;
 
    gas_auto_state_singleton auto_state_table(get_self(), get_self().value);
    auto auto_state = auto_state_table.exists() ? auto_state_table.get() : gas_auto_state{};
@@ -416,9 +580,13 @@ void system_contract::advance_gas_settlement(uint32_t current_slot) {
 
    const uint64_t current_epoch = uint64_t(current_slot) / config.epoch_slots;
    if (auto_state.next_epoch >= current_epoch) return;
+   if (!config.enabled && auto_state.next_epoch > config.settlement_end_epoch.value()) return;
 
-   // Keep current block accounting when the next historical epoch needs recovery.
-   const gas_epoch_configs epoch_configs(get_self(), get_self().value);
+   gas_reward_hold_singleton holds(get_self(), get_self().value);
+   if (holds.exists() && holds.get().epoch_id == auto_state.next_epoch) return;
+
+   // Missing historical configuration must not roll back current block accounting.
+   gas_epoch_configs epoch_configs(get_self(), get_self().value);
    if (epoch_configs.find(auto_state.next_epoch) == epoch_configs.end()) return;
 
    gas_settlements settlements(get_self(), get_self().value);

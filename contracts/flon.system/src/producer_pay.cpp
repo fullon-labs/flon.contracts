@@ -570,11 +570,12 @@ namespace eosiosystem {
             auto delta = deltas.begin();
             while (delta != deltas.end() && processed < max_rows) {
                auto producer_itr = _producers.find(delta->producer.value);
-               check(producer_itr != _producers.end(), "pending vote producer not found");
-               _producers.modify(producer_itr, same_payer, [&](auto& row) {
-                  row.total_votes += delta->votes_delta;
-                  check(row.total_votes >= 0, "producer's elected votes can not be negative");
-               });
+               if (producer_itr != _producers.end()) {
+                  _producers.modify(producer_itr, same_payer, [&](auto& row) {
+                     row.total_votes += delta->votes_delta;
+                     check(row.total_votes >= 0, "producer's elected votes can not be negative");
+                  });
+               }
                delta = deltas.erase(delta);
                ++processed;
             }
@@ -865,6 +866,27 @@ namespace eosiosystem {
          check( reward_epoch_start == _gstate.reward_started_time,
             "reward epoch start cannot change after reward accounting has started");
       }
+   }
+
+   void system_contract::setrwdlen( uint64_t first_epoch_id, uint32_t epoch_seconds ) {
+      require_auth(get_self());
+      check(epoch_seconds > 0 && epoch_seconds <= std::numeric_limits<uint32_t>::max() / 2,
+            "invalid reward epoch duration");
+      const auto current_epoch = current_reward_epoch(current_time_point());
+      check(first_epoch_id == current_epoch + 1, "duration change must start in the next reward epoch");
+
+      reward_epoch_plans_table plans(get_self(), get_self().value);
+      check(plans.begin() != plans.end(), "initialize reward epoch plans first");
+      check(plans.rbegin()->first_epoch_id < first_epoch_id, "a reward epoch change is already scheduled");
+      const uint32_t start_slot = reward_epoch_start_slot(first_epoch_id);
+      const uint32_t slots = epoch_seconds * 2;
+      check(static_cast<uint64_t>(start_slot) + slots - 1 <= std::numeric_limits<uint32_t>::max(),
+            "reward epoch slot overflow");
+      plans.emplace(get_self(), [&](auto& row) {
+         row.first_epoch_id = first_epoch_id;
+         row.start_slot = start_slot;
+         row.epoch_slots = slots;
+      });
    }
 
    void system_contract::setrwdcfg( const time_point& start_time ) {

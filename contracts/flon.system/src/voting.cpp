@@ -108,7 +108,7 @@ namespace eosiosystem {
       }, producer_authority );
 
       if (!flon::voter_reward::is_producer_registered(voter_reward_account, producer)) {
-         flon::voter_reward::regproducer_action reg_act{ voter_reward_account, { {producer, active_permission} } };
+         flon::voter_reward::regproducer_action reg_act{ voter_reward_account, { {get_self(), active_permission}, {producer, active_permission} } };
          reg_act.send( producer );
       }
 
@@ -542,6 +542,12 @@ namespace eosiosystem {
          check( producers[i - 1] < producers[i], "producer votes must be unique and sorted" );
       }
 
+      for (const auto& producer : producers) {
+         const auto registered = _producers.find(producer.value);
+         check(registered != _producers.end(), "producer " + producer.to_string() + " is not registered");
+         check(registered->active(), "producer " + producer.to_string() + " is not active");
+      }
+
       materialize_pending_vote(voter_name);
       auto voter_itr = _voters.find( voter_name.value );
       check( voter_itr != _voters.end(), "voter not found" ); /// addvote creates voter object
@@ -710,26 +716,35 @@ namespace eosiosystem {
 
       auto voter_itr = _voters.find(voter.value);
       CHECK(voter_itr != _voters.end(), "voter not found")
+      auto producers = pending_itr->producers;
+      producers.erase(std::remove_if(producers.begin(), producers.end(), [&](name producer) {
+         return _producers.find(producer.value) == _producers.end();
+      }), producers.end());
+      auto allocations = target_vote_allocations(voter, pending_itr->producers, pending_itr->votes, true);
+      allocations.erase(std::remove_if(allocations.begin(), allocations.end(), [&](const auto& entry) {
+         return _producers.find(entry.producer.value) == _producers.end();
+      }), allocations.end());
+
       _voters.modify(voter_itr, same_payer, [&](auto& row) {
          row.votes = pending_itr->votes;
-         row.producers = pending_itr->producers;
+         row.producers = producers;
       });
       pending_voter_allocations_table pending_allocations(get_self(), get_self().value);
       voter_allocations_table active_allocations(get_self(), get_self().value);
       auto pending_allocation_itr = pending_allocations.find(voter.value);
       auto active_allocation_itr = active_allocations.find(voter.value);
-      if (pending_allocation_itr != pending_allocations.end()) {
+      if (pending_allocation_itr != pending_allocations.end() || producers != pending_itr->producers) {
          if (active_allocation_itr == active_allocations.end()) {
-            active_allocations.emplace(voter, [&](auto& row) {
+            active_allocations.emplace(pending_allocation_itr == pending_allocations.end() ? get_self() : voter, [&](auto& row) {
                row.voter = voter;
-               row.allocations = pending_allocation_itr->allocations;
+               row.allocations = allocations;
             });
          } else {
             active_allocations.modify(active_allocation_itr, same_payer, [&](auto& row) {
-               row.allocations = pending_allocation_itr->allocations;
+               row.allocations = allocations;
             });
          }
-         pending_allocations.erase(pending_allocation_itr);
+         if (pending_allocation_itr != pending_allocations.end()) pending_allocations.erase(pending_allocation_itr);
       } else if (active_allocation_itr != active_allocations.end()) {
          active_allocations.erase(active_allocation_itr);
       }
