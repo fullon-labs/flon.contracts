@@ -753,21 +753,33 @@ namespace eosiosystem {
    #ifdef ENABLE_VOTING_PRODUCER
    void system_contract::claimrewards( const name& caller, const name& producer,
                                        uint16_t max_steps ) {
+      pay_rewards(caller, producer, max_steps, true, true);
+   }
+
+   void system_contract::claimbase(name caller, name producer, uint16_t max_steps) {
+      pay_rewards(caller, producer, max_steps, true, false);
+   }
+
+   void system_contract::claimgas(name caller, name producer, uint16_t max_steps) {
+      pay_rewards(caller, producer, max_steps, false, true);
+   }
+
+   void system_contract::pay_rewards(name caller, name producer, uint16_t max_steps, bool base, bool gas) {
       require_auth(caller);
       check(max_steps > 0 && max_steps <= 48, "max_steps must be between 1 and 48");
 
       auto prod = _producers.find(producer.value);
       check( prod != _producers.end(), "producer not found" );
       gas_epoch_claims_table gas_claim_rows(get_self(), producer.value);
-      const bool has_base = prod->unclaimed_rewards.amount > 0;
-      const bool has_gas = gas_claim_rows.begin() != gas_claim_rows.end();
+      const bool has_base = base && prod->unclaimed_rewards.amount > 0;
+      const bool has_gas = gas && gas_claim_rows.begin() != gas_claim_rows.end();
       check(has_base || has_gas, "all rewards claimed");
 
       asset producer_rewards(0, core_symbol());
       producer_epoch_claims_table claim_rows(get_self(), producer.value);
       uint16_t processed = 0;
       auto claim_row = claim_rows.begin();
-      while (claim_row != claim_rows.end() && processed < max_steps) {
+      while (base && claim_row != claim_rows.end() && processed < max_steps) {
          producer_rewards += claim_row->quantity;
          claim_row = claim_rows.erase(claim_row);
          ++processed;
@@ -789,6 +801,12 @@ namespace eosiosystem {
          transfer_act.send(get_self(), producer, producer_rewards, "producer base rewards");
       }
       if (has_gas) {
+         gas_reserve_table reserve(get_self(), get_self().value);
+         if (!reserve.exists() || available_gas_balance() < reserve.get().outstanding) {
+            check(producer_rewards.amount > 0, "gas rewards not fully backed");
+            return;
+         }
+         auto debt = reserve.get();
          asset gas_rewards(0, core_symbol());
          uint16_t gas_steps = 0;
          auto gas_claim = gas_claim_rows.begin();
@@ -798,6 +816,9 @@ namespace eosiosystem {
             ++gas_steps;
          }
          if (gas_rewards.amount > 0) {
+            check(debt.outstanding >= gas_rewards, "gas reserve mismatch");
+            debt.outstanding -= gas_rewards;
+            reserve.set(debt, get_self());
             token::transfer_action(token_account, {{gas_account, active_permission}})
                .send(gas_account, producer, gas_rewards, "producer GAS rewards");
          }

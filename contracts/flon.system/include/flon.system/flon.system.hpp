@@ -631,6 +631,13 @@ namespace eosiosystem {
    };
    using gas_reward_config_singleton = eosio::singleton<"gasrewcfg"_n, gas_reward_config>;
 
+   // Includes amounts committed to partially distributed epochs.
+   struct [[eosio::table("gasreserve"), eosio::contract("flon.system")]] gas_reserve {
+      asset outstanding;
+      checksum256 migration_evidence;
+   };
+   using gas_reserve_table = eosio::singleton<"gasreserve"_n, gas_reserve>;
+
    struct [[eosio::table, eosio::contract("flon.system")]] gas_node_stat {
       name owner;
       uint8_t role = 0; // 1 active, 2 standby
@@ -693,6 +700,7 @@ namespace eosiosystem {
       // Added at the end for binary compatibility with existing rows. Counts
       // scheduled Active BPs that produced at least one block in the epoch.
       binary_extension<uint32_t> active_reward_participants;
+      binary_extension<bool> reserved;
       uint64_t primary_key() const { return epoch_id; }
    };
    using gas_settlements = eosio::multi_index<"gassettles"_n, gas_settlement>;
@@ -1298,6 +1306,9 @@ namespace eosiosystem {
          void setgasrwcfg(bool enabled, uint32_t epoch_slots, uint16_t active_min_bp,
                           uint16_t pool_bp, uint16_t active_share_bp);
 
+         [[eosio::action]] void initgasdebt(asset outstanding, checksum256 evidence);
+         [[eosio::action]] void claimbase(name caller, name producer, uint16_t max_steps);
+         [[eosio::action]] void claimgas(name caller, name producer, uint16_t max_steps);
          [[eosio::action]] void skipgasepoch(uint64_t epoch_id);
          [[eosio::action]] void setgasrwhold(uint64_t epoch_id, bool hold);
          [[eosio::action]] void restoregas(uint64_t epoch_id, uint64_t gas_value, bool append,
@@ -1366,6 +1377,8 @@ namespace eosiosystem {
          void accumulate_gas_slot_stats(
             uint32_t from_slot, uint32_t to_slot,
             const std::vector<eosio::producer_slot_stats_v2>& samples);
+         void pay_rewards(name caller, name producer, uint16_t max_steps, bool base, bool gas);
+         asset available_gas_balance() const;
          void advance_gas_settlement(uint32_t current_slot);
          void beginsettle(uint64_t epoch_id);
          void settlenext(uint64_t epoch_id, uint16_t max_rows);

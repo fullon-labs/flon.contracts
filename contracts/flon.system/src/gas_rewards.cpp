@@ -27,6 +27,44 @@ int64_t mul_div(int64_t value, uint64_t multiplier, uint64_t divisor,
 }
 }
 
+namespace {
+void require_ram_feature() {
+   // Digest includes the GAS_FEE_TOTALS dependency.
+   const auto feature = checksum256::make_from_word_sequence<uint64_t>(
+      0x2fbec526f12e0877ULL, 0xffd9c5ed852f409cULL, 0xe7895d99191b4ffaULL, 0xde4060f5f0603b14ULL);
+   check(eosio::is_feature_activated(feature), "activate REFUNDABLE_RAM_GAS first");
+}
+
+struct gas_balance_row {
+   asset balance;
+   uint64_t primary_key() const { return balance.symbol.code().raw(); }
+   EOSLIB_SERIALIZE(gas_balance_row, (balance))
+};
+}
+
+asset system_contract::available_gas_balance() const {
+   const auto sym = core_symbol();
+   eosio::multi_index<"accounts"_n, gas_balance_row> balances(token_account, gas_account.value);
+   auto it = balances.find(sym.code().raw());
+   return it == balances.end() ? asset(0, sym) : it->balance;
+}
+
+// Legacy gasclaims are scoped by BP and cannot be enumerated globally in WASM.
+// Reconcile every scope at one irreversible block before this one-time import.
+void system_contract::initgasdebt(asset outstanding, checksum256 evidence) {
+   require_auth(get_self());
+   gas_reserve_table reserve(get_self(), get_self().value);
+   check(!reserve.exists(), "gas reserve already initialized");
+   gas_reward_config_singleton config(get_self(), get_self().value);
+   require_ram_feature();
+   check(config.exists(), "no legacy gas configuration");
+   check(evidence != checksum256{}, "missing reconciliation evidence");
+   check(outstanding.is_valid() && outstanding.symbol == core_symbol() && outstanding.amount >= 0,
+         "invalid outstanding gas amount");
+   check(outstanding <= available_gas_balance(), "insufficient gas backing");
+   reserve.set({outstanding, evidence}, get_self());
+}
+
 void system_contract::setgasrwcfg(bool enabled, uint32_t epoch_slots,
                                   uint16_t active_min_bp, uint16_t pool_bp,
                                   uint16_t active_share_bp) {
@@ -38,6 +76,13 @@ void system_contract::setgasrwcfg(bool enabled, uint32_t epoch_slots,
    gas_reward_config_singleton config(get_self(), get_self().value);
    gas_auto_state_singleton auto_state(get_self(), get_self().value);
    const uint32_t current_slot = eosio::current_block_time().slot;
+   gas_reserve_table reserve(get_self(), get_self().value);
+   if (enabled) {
+      require_ram_feature();
+      check(!config.exists() || reserve.exists(), "reconcile legacy gas claims first");
+   }
+   if (!config.exists() && !reserve.exists())
+      reserve.set({asset(0, core_symbol()), checksum256{}}, get_self());
    if (config.exists()) {
       auto old = config.get();
       const bool same_config = epoch_slots == old.epoch_slots && active_min_bp == old.active_min_bp &&
@@ -326,11 +371,29 @@ void system_contract::settlenext(uint64_t epoch_id, uint16_t max_rows) {
 
       settlement = settlements.find(epoch_id);
       if (settlement->incident_hold) return;
-      settlements.modify(settlement, eosio::same_payer, [&](auto& row) { row.funded = true; });
+
       return;
    }
 
-   check(settlement->funded, "settlement is not funded");
+   // Reserve once before the first batch. Imported claims already include any
+   // allocations from legacy partial batches, so only reserve the remainder.
+   gas_reserve_table reserve(get_self(), get_self().value);
+   if (!reserve.exists()) return;
+   auto debt = reserve.get();
+   const auto balance = available_gas_balance();
+   if (balance < debt.outstanding) return;
+   if (!settlement->reserved.has_value() || !settlement->reserved.value()) {
+      const auto remaining = settlement->pool - settlement->active_allocated - settlement->standby_allocated;
+      check(remaining.amount >= 0, "negative gas pool remainder");
+      if (balance - debt.outstanding < remaining) return;
+      debt.outstanding += remaining;
+      reserve.set(debt, get_self());
+      settlements.modify(settlement, eosio::same_payer, [&](auto& row) {
+         if (!row.active_reward_participants.has_value()) row.active_reward_participants = uint32_t{0};
+         row.reserved = true;
+         row.funded = true;
+      });
+   }
    name cursor = settlement->cursor;
    auto hash = settlement->allocation_hash;
    int64_t active_allocated = settlement->active_allocated.amount;
@@ -403,7 +466,7 @@ void system_contract::resolveincdt(uint64_t epoch_id, bool proceed) {
       return;
    }
    settlements.modify(settlement, eosio::same_payer, [&](auto& row) {
-      row.phase = 2; row.incident_hold = false; row.funded = true;
+      row.phase = 2; row.incident_hold = false; row.funded = false;
    });
 }
 
