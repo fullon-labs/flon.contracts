@@ -4,7 +4,7 @@ project(flon_system_contracts)
 
 set(VERSION_MAJOR 0)
 set(VERSION_MINOR 9)
-set(VERSION_PATCH 6)
+set(VERSION_PATCH 7)
 # set(VERSION_SUFFIX "alpha")
 
 if(VERSION_SUFFIX)
