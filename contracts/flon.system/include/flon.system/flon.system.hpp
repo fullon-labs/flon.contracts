@@ -447,6 +447,39 @@ namespace eosiosystem {
    static constexpr uint32_t probation_missed_streak_limit = 12;
    static constexpr uint32_t max_suspension_epochs = 8;
 
+   struct performance_rules {
+      uint32_t min_samples = min_expected_blocks;
+      uint32_t max_epochs = 6;
+      uint32_t streak_limit = probation_missed_streak_limit;
+      uint16_t qualified_bp = 9900;
+      uint16_t warning_bp = 9500;
+      uint16_t suspend_bp = 9000;
+      EOSLIB_SERIALIZE(performance_rules, (min_samples)(max_epochs)(streak_limit)(qualified_bp)(warning_bp)(suspend_bp))
+   };
+
+   struct [[eosio::table("bpperfcfg"), eosio::contract("flon.system")]] performance_config {
+      uint64_t effective_epoch = 0;
+      performance_rules previous;
+      performance_rules current;
+   };
+   using performance_configs = eosio::singleton<"bpperfcfg"_n, performance_config>;
+
+   // Only unfinished windows occupy RAM. No historical rows per epoch.
+   struct [[eosio::table, eosio::contract("flon.system")]] bp_performance_accumulator {
+      name producer;
+      uint64_t start_epoch = 0;
+      uint64_t last_epoch = 0;
+      uint64_t expected_blocks = 0;
+      uint64_t produced_blocks = 0;
+      uint64_t missed_blocks = 0;
+      performance_rules rules;
+      uint64_t primary_key() const { return producer.value; }
+      uint64_t expires() const { return start_epoch + rules.max_epochs; }
+   };
+   using bp_windows = eosio::multi_index<"bpperfacc"_n, bp_performance_accumulator,
+      eosio::indexed_by<"byexpiry"_n, eosio::const_mem_fun<bp_performance_accumulator,
+         uint64_t, &bp_performance_accumulator::expires>>>;
+
    enum class bp_performance_status : uint8_t {
       unassessed          = 0,
       qualified          = 1,
@@ -469,6 +502,7 @@ namespace eosiosystem {
       uint8_t  status = static_cast<uint8_t>(bp_performance_status::unassessed);
       uint32_t warning_count = 0;
       binary_extension<uint64_t> idle_skipped_blocks;
+      binary_extension<uint32_t> window_reward_bp;
 
       uint64_t primary_key() const { return producer.value; }
    };
@@ -992,6 +1026,9 @@ namespace eosiosystem {
          [[eosio::action]]
          void resumeprod( const name& producer );
 
+         [[eosio::action]]
+         void setbppfcfg( const performance_rules& rules );
+
          /**
           * Clear a suspended producer's recovery cooldown. This privileged
           * action does not resume the producer or erase its penalty history.
@@ -1421,6 +1458,7 @@ namespace eosiosystem {
          uint64_t suspension_cooldown_epochs( uint32_t suspension_count ) const;
          bool is_performance_eligible( const name& producer, uint64_t epoch_id ) const;
          uint32_t reward_factor_basis_points( const bp_performance* stats, bool network_incident ) const;
+         void clear_bp_window( name producer );
          void advance_reward_epoch_seal( uint16_t max_rows );
          void classify_producer_epoch( uint64_t epoch_id, const bp_performance& stats,
                                        bool complete_sample, bool network_incident );

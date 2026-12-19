@@ -181,6 +181,7 @@ namespace eosiosystem {
       _producers.modify( prod, same_payer, [&]( producer_info& info ){
          info.deactivate();
       });
+      clear_bp_window(producer);
    }
 
    void system_contract::resumeprod( const name& producer ) {
@@ -204,6 +205,7 @@ namespace eosiosystem {
          row.probation_started_epoch = epoch_id;
          row.probation_missed_streak = 0;
       });
+      clear_bp_window(producer);
    }
 
    void system_contract::resetbpcool( const name& producer ) {

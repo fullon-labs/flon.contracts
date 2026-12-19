@@ -15,6 +15,62 @@ namespace eosiosystem {
    using eosio::token;
 
 
+   static performance_rules rules_at(name self, uint64_t epoch) {
+      performance_configs configs(self, self.value);
+      const auto cfg = configs.get_or_default();
+      return epoch < cfg.effective_epoch ? cfg.previous : cfg.current;
+   }
+
+   void system_contract::setbppfcfg(const performance_rules& rules) {
+      require_auth(get_self());
+      check(rules.min_samples >= 2 && rules.min_samples <= 100000, "invalid sample minimum");
+      check(rules.max_epochs >= 1 && rules.max_epochs <= 32, "invalid window length");
+      check(rules.streak_limit >= 1 && rules.streak_limit <= 1200, "invalid streak limit");
+      check(0 < rules.suspend_bp && rules.suspend_bp < rules.warning_bp &&
+            rules.warning_bp < rules.qualified_bp && rules.qualified_bp <= 10000,
+            "invalid performance thresholds");
+      performance_configs configs(get_self(), get_self().value);
+      const auto cfg = configs.get_or_default();
+      reward_epoch_singleton epochs(get_self(), get_self().value);
+      // Keep the old rules until every earlier seal has consumed them.
+      check(epochs.get_or_default().next_epoch_to_close >= cfg.effective_epoch,
+            "previous performance configuration still pending");
+      const uint64_t first = _gstate.reward_started_time == time_point() ||
+         current_time_point() < _gstate.reward_started_time ? 0 :
+         current_reward_epoch(current_time_point()) + 1;
+      configs.set(performance_config{first, cfg.current, rules}, get_self());
+   }
+
+   void system_contract::clear_bp_window(name producer) {
+      bp_windows windows(get_self(), get_self().value);
+      auto it = windows.find(producer.value);
+      if (it != windows.end()) windows.erase(it);
+   }
+
+   static bp_performance_accumulator preview_window(name self, const bp_performance& stats) {
+      bp_windows windows(self, self.value);
+      auto it = windows.find(stats.producer.value);
+      bp_performance_accumulator w;
+      if (it != windows.end() && it->expires() > stats.epoch_id) {
+         w = *it;
+         if (w.last_epoch >= stats.epoch_id) return w;
+      } else {
+         w.producer = stats.producer;
+         w.start_epoch = stats.epoch_id;
+         w.rules = rules_at(self, stats.epoch_id);
+      }
+      w.last_epoch = stats.epoch_id;
+      w.expected_blocks += stats.expected_blocks;
+      w.produced_blocks += stats.produced_blocks;
+      w.missed_blocks += stats.missed_blocks;
+      return w;
+   }
+
+   static uint32_t performance_rate(const bp_performance_accumulator& w) {
+      return w.expected_blocks ? static_cast<uint32_t>(
+         static_cast<uint128_t>(w.produced_blocks) * 10000 / w.expected_blocks) : 0;
+   }
+
    int64_t mining_reward_cap_amount(const symbol& core) {
       constexpr int64_t mining_reward_cap_tokens = 500000000;
       int64_t scale = 1;
@@ -221,7 +277,11 @@ namespace eosiosystem {
                const uint64_t updated_streak = all_assigned_slots_missed
                   ? static_cast<uint64_t>(prior_streak) + sample.missed
                   : sample.trailing_missed_streak;
-               const bool suspend = updated_streak >= probation_missed_streak_limit;
+               bp_windows windows(get_self(), get_self().value);
+               auto open = windows.find(sample.producer.value);
+               const auto limit = open != windows.end() && open->expires() > epoch_id
+                  ? open->rules.streak_limit : rules_at(get_self(), epoch_id).streak_limit;
+               const bool suspend = updated_streak >= limit;
                const uint32_t suspension_count = state_itr->suspension_count + (suspend ? 1 : 0);
                const uint32_t warning_count = state_itr->warning_count + (suspend ? 1 : 0);
                const uint64_t suspended_until = suspend
@@ -240,6 +300,7 @@ namespace eosiosystem {
                   }
                });
                if (suspend) {
+                  clear_bp_window(sample.producer);
                   auto stats_itr = bp_stats.find(sample.producer.value);
                   if (stats_itr != bp_stats.end()) {
                      bp_stats.modify(stats_itr, same_payer, [&](auto& row) {
@@ -342,6 +403,8 @@ namespace eosiosystem {
 
    uint32_t system_contract::reward_factor_basis_points( const bp_performance* stats,
                                                           bool network_incident ) const {
+      // Older seals can be in the payment phase at upgrade time.
+      if (stats && stats->window_reward_bp.has_value()) return stats->window_reward_bp.value();
       if (stats == nullptr || network_incident || stats->expected_blocks < min_expected_blocks)
          return ratio_boost;
       if (stats->status == static_cast<uint8_t>(bp_performance_status::insufficient_sample) ||
@@ -360,30 +423,41 @@ namespace eosiosystem {
                                                    const bp_performance& stats,
                                                    bool complete_sample,
                                                    bool network_incident ) {
-      auto status = bp_performance_status::qualified;
-      if (!complete_sample || stats.expected_blocks < min_expected_blocks) {
-         status = bp_performance_status::insufficient_sample;
-      } else if (network_incident) {
-         status = bp_performance_status::network_incident;
-      } else if (stats.produced_blocks * 100 < stats.expected_blocks * 90) {
-         status = bp_performance_status::suspended;
-      } else if (stats.produced_blocks * 100 < stats.expected_blocks * 95) {
-         status = bp_performance_status::warning;
-      } else if (stats.produced_blocks * 100 < stats.expected_blocks * 99) {
-         status = bp_performance_status::degraded;
-      }
-
+      using rating = bp_performance_status;
       producer_performance_state_table states(get_self(), get_self().value);
       auto state_itr = states.find(stats.producer.value);
-      const bool was_probation = state_itr != states.end() &&
-         state_itr->status == static_cast<uint8_t>(bp_performance_status::probation);
-      if (was_probation && (status == bp_performance_status::insufficient_sample ||
-                            status == bp_performance_status::network_incident)) {
-         status = bp_performance_status::probation;
+      const auto prior = state_itr == states.end() ? rating::unassessed :
+         static_cast<rating>(state_itr->status);
+      const bool already_suspended = prior == rating::suspended;
+      const auto w = preview_window(get_self(), stats);
+      const auto prod = _producers.find(stats.producer.value);
+      const bool stale = prior == rating::probation && epoch_id < state_itr->probation_started_epoch;
+      const bool valid = complete_sample && !network_incident && !stale && stats.expected_blocks > 0;
+      const bool ready = valid && w.expected_blocks >= w.rules.min_samples;
+      uint32_t factor = ratio_boost;
+      auto status = network_incident ? rating::network_incident : rating::insufficient_sample;
+      if (ready) {
+         const auto rate = performance_rate(w);
+         status = rate < w.rules.suspend_bp ? rating::suspended :
+                  rate < w.rules.warning_bp ? rating::warning :
+                  rate < w.rules.qualified_bp ? rating::degraded : rating::qualified;
+         // Only the closing epoch's gross is adjusted. Past payouts stay final.
+         factor = rate < w.rules.warning_bp ? 0 : rate < w.rules.qualified_bp ? rate : ratio_boost;
       }
-      const bool already_suspended = state_itr != states.end() &&
-         state_itr->status == static_cast<uint8_t>(bp_performance_status::suspended);
-      if (already_suspended) status = bp_performance_status::suspended;
+      if (already_suspended) status = rating::suspended;
+      if (!ready && prior == rating::probation) status = rating::probation;
+      const bool keep_grade = !ready && (prior == rating::qualified ||
+         prior == rating::warning || prior == rating::degraded);
+
+      if (ready || already_suspended || prod == _producers.end() || !prod->active() ||
+          epoch_id + 1 >= w.expires()) {
+         clear_bp_window(stats.producer);
+      } else if (valid) {
+         bp_windows windows(get_self(), get_self().value);
+         auto open = windows.find(stats.producer.value);
+         if (open == windows.end()) windows.emplace(get_self(), [&](auto& row) { row = w; });
+         else windows.modify(open, same_payer, [&](auto& row) { row = w; });
+      }
 
       uint32_t warnings = state_itr == states.end() ? 0 : state_itr->warning_count;
       if (status == bp_performance_status::warning ||
@@ -405,7 +479,7 @@ namespace eosiosystem {
             row.probation_started_epoch = 0;
             row.probation_missed_streak = 0;
          });
-      } else {
+      } else if (!keep_grade) {
          states.modify(state_itr, same_payer, [&](auto& row) {
             row.status = static_cast<uint8_t>(status);
             row.warning_count = warnings;
@@ -424,6 +498,8 @@ namespace eosiosystem {
          epoch_stats.modify(epoch_itr, same_payer, [&](auto& row) {
             row.status = static_cast<uint8_t>(status);
             row.warning_count = warnings;
+            if (!row.idle_skipped_blocks.has_value()) row.idle_skipped_blocks = 0;
+            row.window_reward_bp = factor;
          });
       }
    }
@@ -437,6 +513,14 @@ namespace eosiosystem {
       auto epoch_state = epoch_state_table.exists() ? epoch_state_table.get() : reward_epoch_state{};
       if (current_reward_epoch(current_time_point()) <= epoch_state.next_epoch_to_close) return;
 
+      // Reclaim at most one expired row per step, including BPs no longer scheduled.
+      {
+         bp_windows windows(get_self(), get_self().value);
+         auto expiry = windows.get_index<"byexpiry"_n>();
+         auto old = expiry.begin();
+         if (old != expiry.end() && old->expires() <= epoch_state.next_epoch_to_close)
+            expiry.erase(old);
+      }
       reward_seal_singleton seal_table(get_self(), get_self().value);
       auto seal = seal_table.exists() ? seal_table.get() : reward_seal_state{};
       if (!seal_table.exists() ||
@@ -461,8 +545,9 @@ namespace eosiosystem {
          while (itr != stats.end() && processed < max_rows) {
             if (itr->expected_blocks > 0) {
                ++seal.active_bp_count;
-               if (complete_sample && itr->expected_blocks >= min_expected_blocks &&
-                   itr->produced_blocks * 100 < itr->expected_blocks * 90) {
+               const auto w = preview_window(get_self(), *itr);
+               if (complete_sample && w.expected_blocks >= w.rules.min_samples &&
+                   performance_rate(w) < w.rules.suspend_bp) {
                   ++seal.failed_bp_count;
                }
             }

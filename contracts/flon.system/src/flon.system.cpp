@@ -250,6 +250,7 @@ namespace eosiosystem {
       _producers.modify( prod, same_payer, [&](auto& p) {
             p.deactivate();
          });
+      clear_bp_window(producer);
    }
    #endif//ENABLE_VOTING_PRODUCER
 
